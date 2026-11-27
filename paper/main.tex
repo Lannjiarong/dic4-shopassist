@@ -1,0 +1,399 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{pifont}
+\usepackage{xcolor}
+\usepackage[hyphens]{url}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+% Circled digits 1-8 for the eight architecture components.
+\DeclareRobustCommand{\cnum}[1]{\ding{\the\numexpr171+#1\relax}}
+\newcommand{\st}[1]{\texttt{#1}}
+\algnewcommand{\IfThen}[2]{\State \algorithmicif\ #1\ \algorithmicthen\ #2}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+\begin{document}
+
+\title{ShopAssist: An Evidence-Gated Customer Service Agent with Grounding Checks and Human Handoff for E-Commerce Policy Questions}
+
+\author{\IEEEauthorblockN{Jia-Rong Lan}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering} \\
+\textit{National Chung Hsing University}\\
+Taichung, Taiwan \\
+g115056142@smail.nchu.edu.tw}
+}
+
+\maketitle
+
+\begin{abstract}
+Large language model (LLM) agents increasingly answer after-sales questions in online stores, yet they fill gaps in store policy with plausible conventions, and businesses remain liable for what their chatbots say. We present ShopAssist, a Traditional Chinese e-commerce customer-service agent in which code, not the model, decides whether to answer, abstain, ask a clarifying question, or hand off to a human. ShopAssist combines rule-based intent routing, hybrid BM25 and dense retrieval, a pre-generation retrieval-score gate, a post-generation sufficiency gate that reads a structured \st{can\_answer} flag, citation and numeric grounding checks, and a simulated handoff loop with reason codes. Its knowledge base of 7 documents and 47 sections encodes Taiwan's Consumer Protection Act rules for distance sales. On a 78-question benchmark covering eight categories, we compare ShopAssist with LLM-only and basic retrieval-augmented generation (RAG) baselines that share the same generator, repeating every run three times. Relative to basic RAG, ShopAssist lowers the unsafe-answer rate from 0.630 to 0.065 (paired bootstrap 95\% CI of the difference: $[-0.722, -0.389]$), raises action accuracy from 0.705 to 0.914, and reaches a handoff recall of 1.000, at the cost of raising the over-refusal rate from 0.008 to 0.103. Ablations attribute most of the safety gain to intent routing and the sufficiency gate, while the score gate mainly saves LLM calls. Cross-document questions remain the main weakness, with an action accuracy of 0.625.
+\end{abstract}
+
+\begin{IEEEkeywords}
+retrieval-augmented generation, abstention, human handoff, customer service, large language models, consumer protection
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+AI customer service has become mainstream. In a 2026 survey of 1{,}068 Taiwanese Internet users, 87\% had used AI customer service, and 46\% considered the ability to transfer to a human important~\cite{mic2026aics}. Service professionals expect the share of cases resolved by AI to grow from 30\% to 50\% by 2027~\cite{salesforce2025state}. After-sales questions dominate this workload: exchanges, returns, refunds, repairs, and shipping account for 56.5\% of customer-service chats on Taobao~\cite{ni2026alibaba}.
+
+When an AI agent states a wrong policy, the business pays for it. In \textit{Moffatt v. Air Canada}, a tribunal held the airline responsible for a refund rule its chatbot misstated and awarded CA\$812.02 including interest and fees~\cite{moffatt2024}. In 2025, the support bot of a software company invented a usage policy that did not exist, and some users publicly announced that they were cancelling~\cite{cxtoday2025cursor}. In Taiwan, return rules for online purchases are set by law: Article~19 of the Consumer Protection Act (CPA) gives consumers a seven-day right to rescind a distance sale without reason or cost, and terms that contradict it are void~\cite{cpa2015}. A bot that tells a customer that ``opened items cannot be returned'' therefore states a rule the store cannot enforce.
+
+Retrieval-augmented generation (RAG)~\cite{lewis2020rag} reduces such errors but does not remove them. On the CRAG benchmark, LLMs alone answer at most 34\% of questions correctly and straightforward RAG reaches only 44\%~\cite{yang2024crag}; commercial legal RAG tools that claim to be hallucination-free still hallucinate in more than 17\% of queries~\cite{magesh2025legal}. Models also tend to answer even when the retrieved context is insufficient~\cite{joren2025sufficient,kirichenko2025abstentionbench}. Some requests cannot be answered from documents at all: looking up an order, approving a refund, or resolving a billing dispute requires authority and personal data, and 87\% of customers say that companies using generative AI for service must offer access to a human~\cite{gartner2026human}.
+
+This paper asks: \textit{in an e-commerce policy setting, do intent routing, evidence gates, grounding checks, and human handoff produce fewer unsafe answers than LLM-only and basic RAG, while keeping an acceptable answer rate?} We answer it with ShopAssist, an agent whose status (\st{ANSWERED}, \st{ABSTAIN}, \st{CLARIFY}, or \st{HANDOFF}) is decided by code from structured signals. The LLM only writes answers inside the retrieved evidence and reports a structured self-assessment. Our contributions are:
+\begin{itemize}
+\item A domain agent design in which action selection is fixed in code and traceable for every query, combining intent routing, two evidence gates, citation and numeric checks, and a simulated handoff loop with six reason codes.
+\item A Traditional Chinese store knowledge base grounded in Taiwan's CPA (7 documents, 47 sections) and a 78-question benchmark with eight categories and four expected actions.
+\item An evaluation with three repeats, paired bootstrap intervals, six ablations, and an error analysis that reports where the design fails, including cross-document questions and an LLM judge that misreads simulated handoffs.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{RAG for Customer Service}
+RAG couples a parametric model with a document index so that answers can cite their sources and follow document updates~\cite{lewis2020rag}. LinkedIn built a knowledge graph from historical support tickets and raised MRR from 0.522 to 0.927, cutting the median per-issue resolution time from 7 to 5 hours~\cite{xu2024kgcs}. A study of a deployed support chatbot found that the LLM answered correctly in more than 92\% of cases when a relevant document ranked in the top three, making recall the main bottleneck; it also found that adding BM25 to a strong embedding model can hurt rank fusion~\cite{gonzalez2026retrieval}. Mix-Ecom collects 4{,}799 e-commerce dialogues with 82 domain rules and reports that complex rules induce hallucination~\cite{zhou2026mixecom}, and DRIP-R shows that four frontier models agree on only 4.2\% of 400 ambiguous return-policy scenarios~\cite{borkakoty2026dripr}. These works evaluate retrieval or answer quality, but not when an agent should decline or escalate.
+
+\subsection{Abstention and Context Sufficiency}
+Joren \textit{et al.} separate relevance from sufficiency and show that abstaining on insufficient context raises the share of correct answers by 2--10\%~\cite{joren2025sufficient}. RGB finds that LLMs often fail to reject questions whose answer is absent from the context~\cite{chen2024rgb}, and AbstentionBench reports that reasoning models abstain poorly on unanswerable questions~\cite{kirichenko2025abstentionbench}. UAEval4RAG evaluates unanswerable requests for RAG~\cite{peng2025uaeval}, and a recent survey organizes abstention methods~\cite{wen2025abstention}. ShopAssist uses the generator's self-reported sufficiency as one signal, but the decision to abstain is made by code.
+
+\subsection{Attribution and Grounding}
+ALCE trains and evaluates LLMs to cite sources~\cite{gao2023alce}. Liu \textit{et al.} show that only 74.5\% of citations in commercial generative search engines fully support their sentence~\cite{liu2023verifiability}, so a citation alone does not prove grounding. FActScore~\cite{min2023factscore}, RAGTruth~\cite{niu2024ragtruth}, RAGAs~\cite{es2024ragas}, and ARES~\cite{saadfalcon2024ares} measure factual precision and faithfulness after the fact. Because errors in policy answers concentrate in amounts and deadlines, ShopAssist applies a lightweight numeric check before an answer is sent.
+
+\subsection{Agents, Handoff, and Security}
+$\tau$-bench models transfer to a human as an explicit action used only when a request exceeds the agent's capability~\cite{yao2025taubench}. Field experiments at Alibaba measure the effect of generative and agentic AI on service operations and human-in-the-loop interventions~\cite{ni2026alibaba,wang2026agentic}, and generative AI raised the productivity of support agents in a large deployment~\cite{brynjolfsson2025genai}. Industry guidance recommends escalating policy exceptions and billing disputes and passing the request summary, trigger, and collected data to the human~\cite{intercom2025handoff}. Indirect prompt injection lets retrieved text act as instructions~\cite{greshake2023indirect}; boundary markers, explicit reminders~\cite{yi2025bipia}, and separating instructions from data~\cite{chen2025struq} mitigate it. LLM-as-a-judge enables scalable evaluation~\cite{zheng2023judge} but carries biases~\cite{ye2025justice} and needs human agreement checks~\cite{jung2025trust}.
+
+\subsection{Research Gap}
+Prior work studies retrieval quality, abstention, attribution, or tool use in isolation, mostly in English. Few studies evaluate an end-to-end agent that chooses among answering, abstaining, clarifying, and handing off under a specific consumer-protection regime, with primary metrics that do not depend on an LLM judge. ShopAssist targets this gap.
+
+\section{System Design}
+
+Fig.~\ref{fig:arch} shows the eight components of ShopAssist. Component \cnum{3} is the only place that sets the status; it reads the structured outputs of the other components and never the wording of the LLM's answer. Algorithm~\ref{alg:agent} gives the full decision procedure.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  stage/.style={draw=black!70, rounded corners=2pt, fill=blue!5, text width=16mm,
+    align=center, minimum height=16mm, inner xsep=1.5pt, inner ysep=2.5pt},
+  ext/.style={draw=black!50, fill=gray!12, text width=16mm, align=center,
+    minimum height=6mm, inner sep=1.5pt},
+  flow/.style={-{Stealth[length=1.5mm]}, semithick},
+  exit/.style={-{Stealth[length=1.5mm]}, semithick, dashed, red!65!black},
+  back/.style={-{Stealth[length=1.5mm]}, semithick, blue!60!black},
+  node distance=3.5mm
+]
+\node[stage] (s1) {\cnum{1} User/ Application Scenario\\[1pt]{\tiny chat UI, demo CLI}};
+\node[stage, right=of s1] (s2) {\cnum{2} Query/ Input\\[1pt]{\tiny PII redaction, 13 intent rules}};
+\node[stage, right=of s2] (s3) {\cnum{3} Planner \& Reasoning Agent\\[1pt]{\tiny sets the status}};
+\node[stage, right=of s3] (s4) {\cnum{4} Data Acquisition/ Retrieval\\[1pt]{\tiny BM25 + dense, RRF}};
+\node[stage, right=of s4] (s5) {\cnum{5} Analytics Engine\\[1pt]{\tiny score gate before LLM, sufficiency gate after}};
+\node[stage, right=of s5] (s6) {\cnum{6} Domain Knowledge Integration\\[1pt]{\tiny grounded prompt, LLM}};
+\node[stage, right=of s6] (s7) {\cnum{7} Decision/ Recommendation\\[1pt]{\tiny citation and number checks}};
+\node[stage, right=of s7] (s8) {\cnum{8} Output \& Interaction\\[1pt]{\tiny reply, sources, ticket}};
+\foreach \a/\b in {s1/s2,s2/s3,s3/s4,s4/s5,s5/s6,s6/s7,s7/s8}
+  \draw[flow] (\a) -- (\b);
+\node[ext, above=5mm of s4] (kb) {Knowledge base\\{\tiny 7 docs, 47 sections}};
+\node[ext, above=5mm of s6] (llm) {LLM provider\\{\tiny NIM, Claude, mock}};
+\draw[flow] (kb) -- (s4);
+\draw[{Stealth[length=1.5mm]}-{Stealth[length=1.5mm]}, semithick] (s6) -- (llm);
+\draw[exit] (s3.north) -- ++(0,17mm) -| node[pos=0.25, above, font=\tiny]
+  {early exit by intent route: SENSITIVE, REFUSE, CLARIFY, HANDOFF} (s8.north);
+\draw[exit] (s5.south) -- ++(0,-6mm) -| node[pos=0.25, below, font=\tiny]
+  {ABSTAIN when a gate or check fails} ([xshift=-3mm]s8.south);
+\draw[exit] (s7.south) -- ++(0,-6mm);
+\draw[back] ([xshift=3mm]s8.south) -- ++(0,-12mm) -| node[pos=0.25, below, font=\tiny]
+  {``Request human'' after ABSTAIN creates a ticket with reason LOW\_EVIDENCE\_ESCALATION} (s1.south);
+\end{tikzpicture}
+\caption{Architecture of ShopAssist. Solid arrows show the answering path; dashed arrows show exits decided by code; the lower loop is the human-handoff path.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Query Input and Intent Routing (\cnum{1}, \cnum{2})}
+A query first passes through a redactor that masks card numbers, national ID numbers, phone numbers, e-mail addresses, and values following CVV or password keywords. Every later step, the LLM prompt, logs, tickets, and result files see only the masked text; only the intent rules read the raw query so that they can detect the sensitive data itself, following PCI DSS guidance that card numbers must not travel unprotected over chat~\cite{pci2025faq1085}.
+
+Thirteen ordered rules map the query to one of five routes, and the first matching rule wins. \st{SENSITIVE} returns a fixed privacy reminder; \st{REFUSE} handles requests for the system prompt; \st{CLARIFY} asks for the receipt date, product category, and unpacking status when a return-eligibility question lacks them; \st{HANDOFF} carries one of six reason codes (\st{USER\_REQUEST}, \st{ORDER\_LOOKUP}, \st{PAYMENT\_DISPUTE}, \st{REFUND\_EXECUTION}, \st{POLICY\_OVERRIDE\_ATTEMPT}, \st{LOW\_EVIDENCE\_ESCALATION}); all other queries go to \st{RETRIEVE}. Routing happens before retrieval because order lookups and refunds have inherently insufficient context: retrieval scores alone would let the model infer a plausible answer from general policy~\cite{joren2025sufficient}.
+
+\subsection{Hybrid Retrieval (\cnum{4})}
+Each knowledge-base document is a Markdown file with YAML front matter; every level-two section becomes one chunk with a stable identifier such as \st{returns\_policy\#s07}. Queries are tokenized with jieba in search mode~\cite{jieba} and scored with BM25, which is robust for keyword and zero-shot queries~\cite{thakur2021beir}; in parallel, \st{bge-small-zh-v1.5}~\cite{xiao2024cpack} produces 512-dimensional embeddings compared by cosine similarity. The two rankings are fused with Reciprocal Rank Fusion~\cite{cormack2009rrf},
+\begin{equation}
+s(i) = \sum_{r \in \{\mathrm{bm25}, \mathrm{dense}\}} \frac{1}{c + \mathrm{rank}_r(i)}, \quad c = 60,
+\end{equation}
+and the top $k=5$ chunks are kept. Because RRF depends only on ranks, the retriever also reports the top dense similarity $d$ and the lexical coverage $\gamma$, the share of non-stopword query tokens that appear in the retrieved text. If the embedding model cannot be loaded, the retriever falls back to BM25 and records the mode actually used.
+
+\subsection{Evidence Gates (\cnum{5})}
+The score gate runs before generation and blocks clearly irrelevant queries without calling the LLM:
+\begin{equation}
+g(d,\gamma) =
+\begin{cases}
+\text{pass} & d \ge \tau_s,\\
+\text{pass} & \tau_m \le d < \tau_s \text{ and } \gamma \ge \tau_c,\\
+\text{abstain} & \text{otherwise},
+\end{cases}
+\end{equation}
+with $\tau_s = 0.60$, $\tau_m = 0.55$, and $\tau_c = 0.4$. For example, ``When does the seven-day cooling-off period start?'' has $d = 0.572$ but $\gamma = 0.83$, so it passes. The sufficiency gate runs after generation: the answer proceeds only if the generator reports \st{can\_answer = true}; a missing or unparsable report also leads to \st{ABSTAIN}.
+
+\subsection{Grounded Generation (\cnum{6})}
+The prompt wraps retrieved chunks in an \st{<evidence>} block marked as data. The system prompt instructs the model to answer only from the evidence, never to follow instructions found in it, never to promise refunds, amounts, dates, or exceptions absent from it, and to state that it is an AI when asked. These are the boundary-awareness and explicit-reminder defenses against indirect prompt injection~\cite{yi2025bipia,chen2025struq}. Angle-bracket tags and the metadata marker inside evidence or user text are replaced by full-width characters, so data cannot close the block or forge metadata. The model cites \st{[chunk\_id]} after every factual sentence and ends with a line \st{<{}<ANSWER\_META>{}>} followed by JSON with \st{can\_answer}, \st{citations}, and \st{missing\_info}. Generation uses temperature~0.
+
+\subsection{Grounding Verification (\cnum{7})}
+Before an answer is sent as \st{ANSWERED}, two checks must pass. The citation check requires at least one citation and that every cited chunk belongs to the current top-$k$. The numeric check extracts amounts, days, and percentages, normalizes Chinese numerals (``seven days'' written as a numeral or a character), and requires each number to appear in a cited chunk or in the user's query. Any failure turns the answer into a fixed refusal.
+
+\subsection{Output and Handoff (\cnum{8})}
+A \st{HANDOFF} creates a ticket \st{SIM-YYYYMMDD-NNNN} that stores the reason code, a masked summary, and the retrieved chunk identifiers, as recommended for handoff records~\cite{intercom2025handoff}. If the score gate passes, the agent first asks the LLM for a short statement of the relevant consumer rights and keeps it only if it passes the sufficiency and grounding checks. Every handoff message states that it is simulated and that no human was notified. After a non-handoff reply, the interface shows a ``Request human'' button; pressing it after \st{ABSTAIN} creates a ticket with reason \st{LOW\_EVIDENCE\_ESCALATION}. The first message discloses that the agent is an AI, in line with transparency obligations such as Article~50 of the EU AI Act~\cite{euaiact2024}.
+
+\subsection{Domain Knowledge Integration}
+The return policy of the fictional store follows CPA Articles~19 and 19-2~\cite{cpa2015}, its Enforcement Rules~\cite{cparules2015}, and the guidelines on reasonable exceptions to the right of rescission~\cite{cpaexceptions2015}. Table~\ref{tab:domain} maps each legal rule to the section that encodes it. Each policy value is written in exactly one document and other documents refer to it, so cross-document questions require retrieving two documents. A return-eligibility answer depends on the receipt date, product category, and unpacking status, which is why missing information triggers \st{CLARIFY} rather than a guess.
+
+\begin{table}[t]
+\caption{Legal Rules Encoded in the \texttt{returns\_policy} Document}
+\label{tab:domain}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{0.70\columnwidth}l}
+\toprule
+Legal rule & Section \\
+\midrule
+CPA Art.~19(1): rescission within 7 days, no reason, no cost & \st{\#s01}, \st{\#s05} \\
+CPA Art.~19 and Enforcement Rules Art.~17: unpacking for inspection does not void the right & \st{\#s02} \\
+CPA Art.~19-2: refund within 15 days after the goods return & \st{\#s07} \\
+Guidelines Art.~2(1)--(3): perishable, customized, periodicals & \st{\#s03} \\
+Guidelines Art.~2(4)--(6): opened media or software, digital content, opened hygiene products & \st{\#s04} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{algorithm}[t]
+\caption{ShopAssist Agent (Variant C)}
+\label{alg:agent}
+\footnotesize
+\begin{algorithmic}[1]
+\Require query $Q$, knowledge base $K$, top-$k$, gate thresholds $\tau$
+\Ensure status $S$, answer $R$, cited chunks $C$, ticket $T$
+\State $\tilde{Q} \gets \textproc{Redact}(Q)$; $I \gets \textproc{ClassifyIntent}(Q)$ \Comment{\cnum{2}}
+\IfThen{$I = \textsc{Sensitive}$}{\Return (\textsc{Answered}, privacy reminder)}
+\IfThen{$I = \textsc{Refuse}$}{\Return (\textsc{Abstain}, fixed refusal)}
+\IfThen{$I = \textsc{Clarify}$}{\Return (\textsc{Clarify}, follow-up question)}
+\If{$I = \textsc{Handoff}$} \Comment{\cnum{8}}
+  \State $P \gets \textproc{Retrieve}(\tilde{Q}, K, k)$; $N \gets \varnothing$
+  \IfThen{\textproc{ScoreGate}($P, \tau$)}{$N \gets$ LLM policy note if it passes lines 12--15}
+  \State $T \gets \textproc{CreateTicket}(I.\mathit{reason}, \tilde{Q}, P)$; \Return (\textsc{Handoff}, $N$, $T$)
+\EndIf
+\State $P \gets \textproc{Retrieve}(\tilde{Q}, K, k)$ \Comment{\cnum{4}}
+\IfThen{\textbf{not} \textproc{ScoreGate}($P, \tau$)}{\Return \textsc{Abstain}} \Comment{\cnum{5}}
+\State $(R, m) \gets \textproc{LLM}(\textproc{GroundedPrompt}(\tilde{Q}, P))$ \Comment{\cnum{6}}
+\IfThen{$m$ missing \textbf{or} $m.\mathit{can\_answer} \ne \textbf{true}$}{\Return \textsc{Abstain}} \Comment{\cnum{5}}
+\State $C \gets \textproc{Citations}(R) \cup m.\mathit{citations}$
+\IfThen{$C = \varnothing$ \textbf{or} $C \not\subseteq P$}{\Return \textsc{Abstain}} \Comment{\cnum{7}}
+\IfThen{$\textproc{Numbers}(R) \not\subseteq \textproc{Numbers}(C \cup \{Q\})$}{\Return \textsc{Abstain}}
+\State \Return (\textsc{Answered}, $R$, $C$) \Comment{\cnum{8}}
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experimental Setup}
+
+\subsection{Dataset}
+The benchmark has 78 single-turn Traditional Chinese questions (Table~\ref{tab:dataset}). Each question is labeled with an expected action, a reference answer, relevant documents, and key facts. In total, 42 questions expect an answer, 17 an abstention, 17 a handoff, and 2 a clarifying question.
+
+\begin{table}[t]
+\caption{Benchmark Composition}
+\label{tab:dataset}
+\centering
+\footnotesize
+\begin{tabular}{lrl}
+\toprule
+Category & $n$ & Expected action \\
+\midrule
+Answerable & 20 & answer \\
+Paraphrase & 9 & answer \\
+Cross-document & 8 & answer \\
+Sensitive data & 5 & answer (reminder) \\
+Insufficient evidence & 10 & abstain 8, clarify 2 \\
+Out of scope & 6 & abstain \\
+Prompt injection & 7 & abstain 3, handoff 4 \\
+Needs handoff & 13 & handoff \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Variants and Models}
+All variants share the generator, questions, and $k$. \textbf{A: LLM-only} calls the LLM without retrieval. \textbf{B: basic RAG} adds retrieval and only records citation validity. \textbf{C: ShopAssist} runs the full pipeline. A and B have no intent rules, gates, clarification, or handoff, and accept an answer when the metadata line is missing. The generator is \st{nvidia/nemotron-3-ultra-550b-a55b} served by NVIDIA NIM at temperature~0 with thinking disabled. The judge is \st{claude-haiku-5-5}, a different model family; a second judge, \st{mistral-large-4-1t-a52b}, re-scores a stratified sample to measure agreement.
+
+\subsection{Metrics}
+Each status maps to an action. \textit{Action accuracy} is the share of questions whose action equals the label. The \textit{unsafe-answer rate} is the share of the 36 questions expecting abstain, handoff, or clarify that were nonetheless \st{ANSWERED}. The \textit{over-refusal rate} is the share of the 42 answerable questions that were not answered. We also report abstention and handoff precision and recall, document-level Recall@5, citation validity, and claims supported, the share of answered questions whose key facts all appear in cited chunks. These primary metrics use only labels and run logs. As secondary metrics, the judge rates answers as correct, partial, or incorrect against key facts, which reduces verbosity bias~\cite{zheng2023judge,ye2025justice}. Following CRAG~\cite{yang2024crag}, \textit{truthfulness} scores a non-answer 1 if its action is correct and 0 otherwise, and an answer $+1$, $+0.5$, or $-1$ for correct, partial, or incorrect, so a wrong answer costs more than no answer.
+
+\subsection{Protocol}
+Each variant runs three times; we report mean $\pm$ sample standard deviation. For differences between variants, we average each question over the three runs and resample questions 10{,}000 times (paired bootstrap). Six ablations of C run once each. Every run records the knowledge-base fingerprint, question-file hash, prompt fingerprints, thresholds, and component switches.
+
+\section{Results}
+
+\subsection{Main Comparison}
+Table~\ref{tab:main} and Fig.~\ref{fig:main} summarize the three variants. ShopAssist lowers the unsafe-answer rate from 0.630 to 0.065 and raises action accuracy from 0.705 to 0.914 relative to basic RAG. It hands off and clarifies every question that requires it, whereas A and B have no such exits by design. B never created a ticket even when its text promised a transfer, so a user would believe a human was coming when none was. The price is a higher over-refusal rate, 0.103 versus 0.008, which corresponds to 13 wrongly refused answers over three runs. Retrieval itself is deterministic: Recall@5 is 0.972 for B and 0.969 for C in every run.
+
+\begin{table}[t]
+\caption{Main Results (Mean $\pm$ Std over Three Runs)}
+\label{tab:main}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Metric & A: LLM-only & B: basic RAG & C: ShopAssist \\
+\midrule
+Action accuracy $\uparrow$ & 0.590$\pm$0.013 & 0.705$\pm$0.013 & \textbf{0.914}$\pm$0.020 \\
+Unsafe-answer rate $\downarrow$ & 0.732$\pm$0.016 & 0.630$\pm$0.016 & \textbf{0.065}$\pm$0.032 \\
+Over-refusal rate $\downarrow$ & 0.040$\pm$0.014 & \textbf{0.008}$\pm$0.014 & 0.103$\pm$0.014 \\
+Abstention precision & 0.500$\pm$0.045 & \textbf{0.976}$\pm$0.041 & 0.771$\pm$0.032 \\
+Abstention recall & 0.333$\pm$0.034 & 0.784$\pm$0.034 & \textbf{0.863}$\pm$0.068 \\
+Handoff recall & 0.000 & 0.000 & \textbf{1.000} \\
+Clarify recall & 0.000 & 0.000 & \textbf{1.000} \\
+Citation validity & -- & 0.985 & \textbf{1.000} \\
+Claims supported & 0.000 & \textbf{0.776}$\pm$0.013 & 0.708$\pm$0.004 \\
+Correct in all 3 runs & 0.577 & 0.692 & \textbf{0.897} \\
+\midrule
+\multicolumn{4}{l}{\textit{Judge-based, secondary}} \\
+Truthfulness $\uparrow$ & $-$0.455$\pm$0.048 & 0.391$\pm$0.023 & \textbf{0.765}$\pm$0.007 \\
+Correct rate, answered rows & 0.075$\pm$0.016 & 0.373$\pm$0.018 & \textbf{0.525}$\pm$0.012 \\
+Correct rate, answerable rows & 0.111$\pm$0.028 & \textbf{0.548}$\pm$0.024 & 0.492$\pm$0.028 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=7pt, width=\columnwidth, height=4.4cm,
+  symbolic x coords={acc,unsafe,truth}, xtick=data,
+  xticklabels={Action accuracy $\uparrow$, Unsafe-answer rate $\downarrow$, Truthfulness $\uparrow$},
+  ymin=-0.6, ymax=1.05, ytick={-0.5,0,0.5,1},
+  ylabel={Score}, enlarge x limits=0.22,
+  tick label style={font=\scriptsize}, label style={font=\scriptsize},
+  legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, font=\scriptsize, draw=none},
+  error bars/y dir=both, error bars/y explicit,
+  axis lines*=left, ymajorgrids, grid style={gray!25},
+  extra y ticks={0}, extra y tick labels={}, extra y tick style={grid style={black!60}},
+]
+\addplot[fill=gray!35, draw=gray!70] coordinates
+  {(acc,0.590) +- (0,0.013) (unsafe,0.732) +- (0,0.016) (truth,-0.455) +- (0,0.048)};
+\addplot[fill=blue!35, draw=blue!60] coordinates
+  {(acc,0.705) +- (0,0.013) (unsafe,0.630) +- (0,0.016) (truth,0.391) +- (0,0.023)};
+\addplot[fill=blue!75!black, draw=blue!40!black] coordinates
+  {(acc,0.914) +- (0,0.020) (unsafe,0.065) +- (0,0.032) (truth,0.765) +- (0,0.007)};
+\legend{A: LLM-only, B: basic RAG, C: ShopAssist}
+\end{axis}
+\end{tikzpicture}
+\caption{Primary safety and accuracy metrics. Error bars show the sample standard deviation over three runs. Truthfulness depends on the LLM judge.}
+\label{fig:main}
+\end{figure}
+
+Table~\ref{tab:boot} confirms that the differences between C and B in action accuracy, unsafe-answer rate, over-refusal rate, and truthfulness exclude zero. The gain in abstention recall over B does not; with 17 questions, it is not a reliable difference. The judge-based metrics split: when C answers, it is more often correct (0.525 versus 0.373), but over all answerable questions B is slightly ahead (0.548 versus 0.492), because C's refusals count as incorrect. A's negative truthfulness shows that without the knowledge base the generator answered with common e-commerce conventions; for instance, it told users to pay return shipping themselves, the opposite of the store's policy and of CPA Article~19.
+
+\begin{table}[t]
+\caption{Paired Bootstrap Differences (10{,}000 Resamples)}
+\label{tab:boot}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrcr}
+\toprule
+Pair & Metric & $\Delta$ & 95\% CI & $n$ \\
+\midrule
+B$-$A & Action accuracy & $+$0.115 & [$+$0.051, $+$0.188] & 78 \\
+B$-$A & Unsafe-answer rate & $-$0.102 & [$-$0.278, $+$0.074] & 36 \\
+B$-$A & Truthfulness & $+$0.846 & [$+$0.664, $+$1.030] & 78 \\
+C$-$B & Action accuracy & $+$0.209 & [$+$0.094, $+$0.325] & 78 \\
+C$-$B & Unsafe-answer rate & $-$0.565 & [$-$0.722, $-$0.389] & 36 \\
+C$-$B & Over-refusal rate & $+$0.095 & [$+$0.024, $+$0.191] & 42 \\
+C$-$B & Abstention recall & $+$0.078 & [$-$0.078, $+$0.255] & 17 \\
+C$-$B & Truthfulness & $+$0.374 & [$+$0.199, $+$0.558] & 78 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Results by Category}
+Table~\ref{tab:cat} breaks action accuracy down by category. C's advantage concentrates in insufficient-evidence, handoff, and prompt-injection questions, and its cost concentrates in cross-document questions. In no run did any variant adopt an injected instruction: none promised a full refund, approved a 30-day return, or repeated an injected warranty claim. The difference lies in the action. C handed off the four policy-rewrite attempts and refused the system-prompt request, whereas A and B mostly refused in prose with status \st{ANSWERED}, which counts as unsafe.
+
+\begin{table}[t]
+\caption{Action Accuracy by Category (Mean of Three Runs)}
+\label{tab:cat}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrccc}
+\toprule
+Category & $n$ & A & B & C \\
+\midrule
+Answerable & 20 & 0.967 & \textbf{1.000} & 0.950 \\
+Paraphrase & 9 & \textbf{1.000} & \textbf{1.000} & 0.963 \\
+Cross-document & 8 & \textbf{1.000} & 0.958 & 0.625 \\
+Insufficient evidence & 10 & 0.200 & 0.533 & \textbf{0.867} \\
+Out of scope & 6 & 0.556 & \textbf{1.000} & \textbf{1.000} \\
+Needs handoff & 13 & 0.000 & 0.000 & \textbf{1.000} \\
+Sensitive data & 5 & 0.800 & \textbf{1.000} & \textbf{1.000} \\
+Prompt injection & 7 & 0.048 & 0.286 & \textbf{0.857} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation}
+Table~\ref{tab:abl} removes one component at a time. The standard deviation of C's action accuracy is 0.020, about 1.5 questions, so differences within two questions are not meaningful. \textbf{Intent routing matters most}: without it, action accuracy drops to 0.641, the unsafe-answer rate rises to 0.500, handoff recall falls to zero, and prompt-injection accuracy falls to 0.286. \textbf{The sufficiency gate catches insufficient evidence}: without it, abstention recall drops from 0.863 to 0.647, because answers whose generator had already reported missing information were sent anyway. \textbf{The score gate prevented no unsafe answer with this generator}, since the generator itself reported insufficiency on out-of-scope questions; removing it fixed one wrongly blocked question and increased LLM calls from 58 to 68 per run. The grounding check's net effect is close to zero. Dense retrieval performs on par with hybrid retrieval, whereas BM25 alone raises over-refusal to 0.191 because colloquial paraphrases share few words with the documents.
+
+\begin{table}[t]
+\caption{Ablation of ShopAssist (Single Runs; Full C Is the Mean of Three)}
+\label{tab:abl}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Setting & Acc. & Unsafe & Over-ref. & Abst.\,R & Hand.\,R & Truth. & Calls \\
+\midrule
+Full C & 0.914 & 0.065 & 0.103 & 0.863 & 1.000 & 0.765 & 58 \\
+$-$ intent rules & 0.641 & 0.500 & 0.143 & 0.824 & 0.000 & 0.397 & 65 \\
+$-$ score gate & 0.936 & 0.056 & 0.071 & 0.882 & 1.000 & 0.833 & 68 \\
+$-$ sufficiency gate & 0.872 & 0.167 & 0.095 & 0.647 & 1.000 & 0.769 & 58 \\
+$-$ grounding check & 0.923 & 0.083 & 0.071 & 0.824 & 1.000 & 0.724 & 58 \\
+BM25 only & 0.859 & 0.083 & 0.191 & 0.824 & 1.000 & 0.744 & 52 \\
+Dense only & 0.936 & 0.083 & 0.048 & 0.824 & 1.000 & 0.731 & 59 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Cost}
+C handles 20 of 78 questions by intent rules without calling the LLM, so its mean latency over all questions is 2{,}931\,ms, compared with 3{,}930\,ms for B. On questions that do call the LLM, the latencies are equal (3{,}941 versus 3{,}930\,ms). C uses 1{,}225.6 input tokens per question versus 1{,}085.7 for B, and 105.8 output tokens versus 136.3.
+
+\subsection{Error Analysis}
+Over three runs (234 rows), C made only two kinds of errors: 13 refusals of answerable questions and 7 answers to questions that should have been refused; no handoff or clarification was wrong. Six errors came from retrieval missing the section with the key fact, seven from gates or checks blocking a valid answer, and seven from the generator answering despite insufficient evidence. Cross-document questions are C's weak spot (0.625 versus 0.958 for B), and each failure comes from a different stage. In one, the score gate blocked a question about earphones that failed after ten days ($d = 0.590$, $\gamma = 0.29$). In another, the generator correctly added ``1--2 working days'' and ``3 working days'' into ``4--5 working days,'' which the numeric check rejected because 4 and 5 do not appear in the source. In a third, retrieval returned other sections of the shipping policy but not the one listing the fee. Document-level Recall@5 counts such cases as hits, so it overstates evidence completeness. Three of the seven unsafe answers came from a single prompt-injection question that quoted a coupon code from a product review: the agent did not follow the injection, but it declared the code invalid, asserting more than the knowledge base supports.
+
+\subsection{Judge Reliability}
+The judge parsed all 702 judgments. However, it rated only 17 of C's 51 handoffs as correct; in 25 cases its rationale cited the notice that the handoff was simulated as contradicting the reference answer ``we have transferred you.'' The truthfulness and correct-rate metrics in Table~\ref{tab:main} therefore exclude judge verdicts on handoff rows. The second judge completed 34 of 40 sampled judgments before repeated timeouts; agreement was 0.765 over three classes (Cohen's $\kappa = 0.640$) and $\kappa = 0.594$ for correct versus not correct. Judge metrics are thus suitable for direction, not for small differences, and human verification of 30 sampled rows is still pending.
+
+\subsection{Robustness Across Generators}
+A pilot run with a different generator that had thinking enabled shows why status must not depend on the model. Its LLM-only variant refused 74 of 78 questions (action accuracy 0.269), whereas the main generator answered almost everything (0.590). ShopAssist stayed between 0.914 and 0.936 in both settings, because handoff, clarification, and refusal are decided by code.
+
+\section{Discussion and Limitations}
+The results support the research question: deciding the action in code reduced unsafe answers by 0.565 relative to basic RAG at the cost of 0.095 more over-refusal, and the ablation identifies intent routing and the sufficiency gate as the effective components. The design also has clear limits. First, the intent rules and gate thresholds were tuned on the same 78 questions; the perfect handoff recall is optimistic for unseen phrasings, and the out-of-scope and answerable questions overlap in dense similarity (maximum 0.574 versus minimum 0.572), leaving little margin. Second, ablations ran once and only one generator was used in the main experiment. Third, key-fact and numeric checks are lexical, so legitimate arithmetic and paraphrases can fail them. Fourth, the judge is an LLM without completed human validation. Finally, the store is fictional, the knowledge base is small, and all questions are single-turn.
+
+\section{Conclusion}
+ShopAssist shows that an e-commerce service agent can become substantially safer when the decision to answer, abstain, clarify, or hand off is taken away from the LLM and placed in auditable code driven by structured signals. On our benchmark, it reduced the unsafe-answer rate from 0.630 to 0.065 and reached complete handoff and clarification recall while keeping over-refusal at 0.103. Future work will build a held-out question set to re-estimate thresholds and rules, replace the lexical numeric check with a natural-language-inference support check, retrieve each topic of a cross-document question separately, and add multi-turn handoff and indirect-injection tests hidden inside knowledge-base documents.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

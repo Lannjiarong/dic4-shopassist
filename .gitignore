@@ -1,0 +1,19 @@
+# LaTeX build output
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Upload bundles for Overleaf
+*.zip
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Files prepared for the course submission
+submission/

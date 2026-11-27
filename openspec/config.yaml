@@ -1,0 +1,30 @@
+schema: spec-driven
+
+context: |
+  Language: Traditional Chinese (zh-TW)
+  All artifacts must be written in Traditional Chinese. Keep technical terms,
+  status codes, identifiers, and file paths in English.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: ShopAssist, a customer-service AI agent for a fictional Taiwanese
+  online store. It answers return, shipping, payment, and promotion questions
+  only from a store knowledge base, cites a source for every fact, abstains
+  when evidence is insufficient, and creates a simulated ticket when a request
+  needs human authority.
+  Stack: Python 3.11+, jieba + BM25, BAAI/bge-small-zh-v1.5 via fastembed,
+  Reciprocal Rank Fusion, Streamlit UI, pluggable LLM providers
+  (openai_compatible for NVIDIA NIM, claude_cli, anthropic, mock).
+  Domain rules: Taiwan Consumer Protection Act Art. 19 and 19-2, and the
+  reasonable-exception guidelines for distance sales.
+  Status values are ANSWERED, ABSTAIN, CLARIFY, HANDOFF. Status is decided by
+  code from structured signals, never by matching LLM wording.
+  This repository also holds the IEEE conference paper about ShopAssist under
+  paper/. Every number in the paper must trace to the ShopAssist experiment
+  report.
+
+rules:
+  specs:
+    - Describe observable behavior only; no class or function names.
+    - Every requirement has at least one WHEN/THEN scenario.
+  tasks:
+    - Each task states how it is verified.
